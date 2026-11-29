@@ -1,0 +1,19 @@
+{
+  "destination": "release",
+  "tag": "co-releases-v1-2713",
+  "folder": "Documents__README_20261129173838_a17ccd",
+  "base_name": "Documents__README_20261129173838_a17ccd.md",
+  "is_split": false,
+  "part_count": 1,
+  "release_url": "https://github.com/kamavingir/Cloud-Downloads/releases/tag/co-releases-v1-2713",
+  "files": [
+    {
+      "name": "Documents__README_20261129173838_a17ccd.md",
+      "url": "https://github.com/kamavingir/Cloud-Downloads/releases/download/co-releases-v1-2713/Documents__README_20261129173838_a17ccd.md",
+      "api_url": "https://api.github.com/repos/kamavingir/Cloud-Downloads/releases/assets/809264814",
+      "id": 809264814,
+      "size": 3061,
+      "download_count": 0
+    }
+  ]
+}
