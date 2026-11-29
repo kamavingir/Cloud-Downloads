@@ -1,0 +1,19 @@
+{
+  "destination": "release",
+  "tag": "co-releases-v1-3459",
+  "folder": "YouTube__watch_20261129174811_991225",
+  "base_name": "TEST_VIDEO_C0DPdy98e4c_360p.mp4",
+  "is_split": false,
+  "part_count": 1,
+  "release_url": "https://github.com/kamavingir/Cloud-Downloads/releases/tag/co-releases-v1-3459",
+  "files": [
+    {
+      "name": "TEST_VIDEO_C0DPdy98e4c_360p.mp4",
+      "url": "https://github.com/kamavingir/Cloud-Downloads/releases/download/co-releases-v1-3459/TEST_VIDEO_C0DPdy98e4c_360p.mp4",
+      "api_url": "https://api.github.com/repos/kamavingir/Cloud-Downloads/releases/assets/809293028",
+      "id": 809293028,
+      "size": 208497,
+      "download_count": 0
+    }
+  ]
+}
