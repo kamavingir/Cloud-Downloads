@@ -1,0 +1,12 @@
+{
+  "destination": "telegram",
+  "target": "@clonyfkh1",
+  "files": [
+    {
+      "name": "TEST_VIDEO_C0DPdy98e4c_480p.mp4",
+      "size": 625601,
+      "message_id": 15885,
+      "url": "https://t.me/clonyfkh1/15885"
+    }
+  ]
+}
