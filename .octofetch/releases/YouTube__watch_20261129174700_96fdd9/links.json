@@ -1,0 +1,19 @@
+{
+  "destination": "release",
+  "tag": "co-releases-v1-7826",
+  "folder": "YouTube__watch_20261129174700_96fdd9",
+  "base_name": "Me_at_the_zoo_jNQXAC9IVRw_240p.mp4",
+  "is_split": false,
+  "part_count": 1,
+  "release_url": "https://github.com/kamavingir/Cloud-Downloads/releases/tag/co-releases-v1-7826",
+  "files": [
+    {
+      "name": "Me_at_the_zoo_jNQXAC9IVRw_240p.mp4",
+      "url": "https://github.com/kamavingir/Cloud-Downloads/releases/download/co-releases-v1-7826/Me_at_the_zoo_jNQXAC9IVRw_240p.mp4",
+      "api_url": "https://api.github.com/repos/kamavingir/Cloud-Downloads/releases/assets/809290008",
+      "id": 809290008,
+      "size": 629172,
+      "download_count": 0
+    }
+  ]
+}
