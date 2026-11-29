@@ -1,0 +1,535 @@
+# OctoFetch-Telegram-Version: 8
+
+name: 'Telegram Upload Engine'
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+on:
+  workflow_dispatch:
+    inputs:
+      file_url:
+        description: 'Direct file URL to download'
+        required: true
+        type: string
+      folder_name:
+        description: 'Folder identifier used for the links manifest path'
+        required: true
+        type: string
+      safe_mode:
+        description: 'Replace the source filename with the sanitised folder name'
+        required: true
+        type: string
+      telegram_target:
+        description: 'Destination channel/group ID or username (e.g. @mychannel or -1001234567890)'
+        required: true
+        type: string
+      telegram_worker_type:
+        description: 'bot or account'
+        required: false
+        type: string
+        default: 'bot'
+      telegram_bot_token:
+        description: 'Bot token (if worker_type is bot)'
+        required: false
+        type: string
+        default: ''
+      telegram_session:
+        description: 'Base64-encoded user session (if worker_type is account)'
+        required: false
+        type: string
+        default: ''
+      telegram_api_id:
+        description: 'Telegram API ID'
+        required: false
+        type: string
+        default: '16612056'
+      telegram_api_hash:
+        description: 'Telegram API Hash'
+        required: false
+        type: string
+        default: 'ae32caf162207865ff93b9b931b2ba54'
+      telegram_caption:
+        description: 'Custom message caption template'
+        required: false
+        type: string
+        default: ''
+      telegram_split_limit_mb:
+        description: 'Maximum file size in MB before splitting (e.g. 2000 for bots/standard, 4000 for premium)'
+        required: false
+        type: string
+        default: '2000'
+      telegram_file_name:
+        description: 'Optional explicit destination filename'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tg-${{ github.event.inputs.folder_name }}
+  cancel-in-progress: false
+
+jobs:
+  telegram-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+
+      - name: Secure & mask credentials
+        run: |
+          set +x
+          python3 - <<'PYEOF'
+          import os, json, sys
+
+          event_path = os.environ.get("GITHUB_EVENT_PATH")
+          inputs = {}
+          if event_path and os.path.exists(event_path):
+              try:
+                  with open(event_path, "r", encoding="utf-8") as f:
+                      event = json.load(f)
+                  inputs = event.get("inputs", {})
+              except Exception:
+                  pass
+
+          # 1. Register secrets with GitHub Actions mask engine (redacts to *** in ALL logs)
+          for key in ["telegram_bot_token", "telegram_session", "telegram_api_hash", "telegram_api_id"]:
+              val = str(inputs.get(key, "")).strip()
+              if val and len(val) > 2:
+                  print(f"::add-mask::{val}")
+
+          # 2. Write to isolated, protected credentials file in runner temp directory
+          tmp_dir = os.environ.get("RUNNER_TEMP", "/tmp")
+          creds_file = os.path.join(tmp_dir, ".telegram_creds.json")
+          creds = {
+              "bot_token": str(inputs.get("telegram_bot_token", "")).strip(),
+              "session_data": str(inputs.get("telegram_session", "")).strip(),
+              "api_id": str(inputs.get("telegram_api_id", "16612056")).strip(),
+              "api_hash": str(inputs.get("telegram_api_hash", "ae32caf162207865ff93b9b931b2ba54")).strip(),
+          }
+          with open(creds_file, "w", encoding="utf-8") as f:
+              json.dump(creds, f)
+          os.chmod(creds_file, 0o600)
+          print("Sensitive credentials registered with runner mask engine.")
+          PYEOF
+
+      - name: Checkout (sparse, fast)
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            .github
+            .octofetch
+          sparse-checkout-cone-mode: false
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends aria2 python3 python3-pip
+          pip3 install --quiet telethon cryptg FastTelethonhelper
+
+      - name: Download source file
+        env:
+          URL: ${{ github.event.inputs.file_url }}
+          FOLDER_INPUT: ${{ github.event.inputs.folder_name }}
+          SAFE_MODE: ${{ github.event.inputs.safe_mode }}
+          OVERRIDE_NAME: ${{ github.event.inputs.telegram_file_name }}
+        run: |
+          set -euo pipefail
+
+          FOLDER=$(printf '%s' "$FOLDER_INPUT" | tr -c 'A-Za-z0-9._-' '_')
+          if [ ${#FOLDER} -gt 100 ]; then
+            FOLDER="${FOLDER:0:100}"
+          fi
+          if [ -z "$FOLDER" ]; then
+            FOLDER="DL_$(date +%Y%m%d%H%M%S)"
+          fi
+          echo "FOLDER=$FOLDER" >> "$GITHUB_ENV"
+
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+          probe_content_disposition() {
+            python3 - "$1" "$UA" 2>/dev/null <<'PYEOF'
+          import sys, re, urllib.request, urllib.parse, ssl
+          url, ua = sys.argv[1], sys.argv[2]
+          ctx = ssl.create_default_context()
+          cd = ""
+          for method in ("HEAD", "GET"):
+              try:
+                  headers = {"User-Agent": ua}
+                  if method == "GET":
+                      headers["Range"] = "bytes=0-0"
+                  req = urllib.request.Request(url, headers=headers, method=method)
+                  with urllib.request.urlopen(req, timeout=12, context=ctx) as r:
+                      cd = r.headers.get("Content-Disposition") or ""
+                      if cd:
+                          break
+              except Exception:
+                  pass
+          if cd:
+              m = re.search(r'''filename\*\s*=\s*UTF-8''([^;\r\n]+)''', cd, re.IGNORECASE)
+              if m:
+                  print(urllib.parse.unquote(m.group(1).strip().strip('"\'')))
+                  sys.exit(0)
+              m = re.search(r'''filename\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;\r\n]+))''', cd, re.IGNORECASE)
+              if m:
+                  name = m.group(1) or m.group(2) or m.group(3) or ""
+                  print(name.strip().strip('"\''))
+                  sys.exit(0)
+          PYEOF
+          }
+
+          INFERRED_NAME=""
+          if [ -n "$OVERRIDE_NAME" ]; then
+            INFERRED_NAME="$OVERRIDE_NAME"
+          else
+            CD_NAME=$(probe_content_disposition "$URL" || true)
+            if [ -n "$CD_NAME" ]; then
+              INFERRED_NAME="$CD_NAME"
+            fi
+          fi
+
+          mkdir -p source_file
+          cd source_file
+
+          if [ -n "$INFERRED_NAME" ] && [ "$SAFE_MODE" != "true" ]; then
+            aria2c -x 16 -s 16 -k 1M \
+              --user-agent="$UA" \
+              --check-certificate=false \
+              --allow-overwrite=true \
+              --auto-file-renaming=false \
+              --out="$INFERRED_NAME" \
+              "$URL" || curl -k -L -A "$UA" -o "$INFERRED_NAME" "$URL"
+          else
+            aria2c -x 16 -s 16 -k 1M \
+              --user-agent="$UA" \
+              --check-certificate=false \
+              --allow-overwrite=true \
+              --auto-file-renaming=false \
+              --content-disposition-default-utf8=true \
+              "$URL" || curl -k -L -A "$UA" -O -J "$URL"
+          fi
+
+          FILE_COUNT=$(find . -maxdepth 1 -type f | wc -l)
+          if [ "$FILE_COUNT" -eq 0 ]; then
+            echo "::error::Download failed - no file produced."
+            exit 1
+          fi
+
+          SRC=$(find . -maxdepth 1 -type f | head -n 1)
+          EXT="${SRC##*.}"
+          if [ "$EXT" = "$SRC" ]; then EXT=""; else EXT=".$EXT"; fi
+
+          if [ "$SAFE_MODE" = "true" ]; then
+            DEST="${FOLDER}${EXT}"
+            if [ "$SRC" != "./$DEST" ]; then
+              mv "$SRC" "$DEST"
+            fi
+          fi
+
+          echo "Downloaded file(s):"
+          ls -lh
+          cd ..
+
+      - name: Upload to Telegram
+        env:
+          FOLDER: ${{ env.FOLDER }}
+          TARGET: ${{ github.event.inputs.telegram_target }}
+          WORKER_TYPE: ${{ github.event.inputs.telegram_worker_type }}
+          CAPTION: ${{ github.event.inputs.telegram_caption }}
+          SPLIT_LIMIT_MB: ${{ github.event.inputs.telegram_split_limit_mb }}
+        run: |
+          set -euo pipefail
+
+          python3 -u - <<'PYEOF'
+          import os, sys, glob, json, math, base64, asyncio
+
+          try:
+              import FastTelethonhelper
+              has_fast = True
+          except Exception:
+              has_fast = False
+
+          folder = os.environ.get("FOLDER")
+          target_chat = os.environ.get("TARGET", "").strip()
+          worker_type = os.environ.get("WORKER_TYPE", "bot").lower()
+          caption_tmpl = os.environ.get("CAPTION", "").strip()
+          split_limit_mb = min(int(os.environ.get("SPLIT_LIMIT_MB", "2000")), 2000)
+
+          # Securely load credentials from isolated temporary file
+          tmp_dir = os.environ.get("RUNNER_TEMP", "/tmp")
+          creds_file = os.path.join(tmp_dir, ".telegram_creds.json")
+          bot_token = ""
+          session_data = ""
+          api_id = 16612056
+          api_hash = "ae32caf162207865ff93b9b931b2ba54"
+
+          if os.path.exists(creds_file):
+              try:
+                  with open(creds_file, "r", encoding="utf-8") as f:
+                      creds = json.load(f)
+                  bot_token = creds.get("bot_token", "").strip()
+                  session_data = creds.get("session_data", "").strip()
+                  raw_id = creds.get("api_id", "").strip()
+                  if raw_id:
+                      api_id = int(raw_id)
+                  raw_hash = creds.get("api_hash", "").strip()
+                  if raw_hash:
+                      api_hash = raw_hash
+              except Exception as e:
+                  print(f"::warning::Could not load credentials: {e}")
+
+          # Dynamic splitting threshold & part sizing:
+          # - Free account / Bot: 2 GB ceiling -> split into 1.9 GB (1900 MB) parts if > 2 GB
+          # - Premium account: 4 GB ceiling -> split into 3.9 GB (3900 MB) parts if > 4 GB
+          if split_limit_mb >= 3000:
+              threshold_bytes = 4000 * 1024 * 1024
+              part_size_bytes = 3900 * 1024 * 1024
+              policy_name = "Premium (Threshold: 4 GB, Part size: 3.9 GB)"
+          else:
+              threshold_bytes = 2000 * 1024 * 1024
+              part_size_bytes = 1900 * 1024 * 1024
+              policy_name = "Free Account / Bot (Threshold: 2 GB, Part size: 1.9 GB)"
+
+          print(f"Telegram auto-split policy: {policy_name}", flush=True)
+
+          # Find downloaded files
+          files = sorted(glob.glob("source_file/*"))
+          files = [f for f in files if os.path.isfile(f)]
+          if not files:
+              print("::error::No files to upload", file=sys.stderr)
+              sys.exit(1)
+
+          # Auto-split files larger than threshold_bytes
+          files_to_upload = []
+          for fpath in files:
+              size = os.path.getsize(fpath)
+              if size > threshold_bytes:
+                  print(f"File {fpath} ({size / (1024*1024):.1f} MB) exceeds {threshold_bytes // (1024*1024)} MB limit. Splitting into {part_size_bytes // (1024*1024)} MB parts...", flush=True)
+                  base_name = os.path.basename(fpath)
+                  part_num = 1
+                  with open(fpath, "rb") as src:
+                      while True:
+                          chunk = src.read(part_size_bytes)
+                          if not chunk:
+                              break
+                          part_path = f"source_file/{base_name}.part{part_num:03d}"
+                          with open(part_path, "wb") as dst:
+                              dst.write(chunk)
+                          files_to_upload.append(part_path)
+                          part_num += 1
+                  os.remove(fpath)
+              else:
+                  files_to_upload.append(fpath)
+
+          print(f"Prepared {len(files_to_upload)} file(s) for Telegram upload.", flush=True)
+
+          async def main():
+              from telethon import TelegramClient
+              from telethon.sessions import StringSession
+              from telethon.errors import (
+                  ChatAdminRequiredError,
+                  ChatWriteForbiddenError,
+                  ChannelPrivateError,
+                  UserNotParticipantError,
+                  FilePartTooBigError,
+                  FloodWaitError
+              )
+
+              def write_manifest(files_list, error_msg=None):
+                  out_dir = os.path.join(".octofetch", "telegram", folder)
+                  os.makedirs(out_dir, exist_ok=True)
+                  data = {
+                      "destination": "telegram",
+                      "target": target_chat,
+                      "files": files_list or []
+                  }
+                  if error_msg:
+                      data["error"] = error_msg
+                  with open(os.path.join(out_dir, "links.json"), "w", encoding="utf-8") as f:
+                      json.dump(data, f, indent=2)
+
+              if not bot_token:
+                  err = "No Telegram bot token found. Please add a Bot Token in OctoFetch Settings."
+                  print(f"::error::{err}", file=sys.stderr)
+                  write_manifest([], err)
+                  sys.exit(1)
+
+              try:
+                  client = TelegramClient(StringSession(), api_id, api_hash)
+                  await client.start(bot_token=bot_token)
+              except Exception as e:
+                  err = f"Telegram Bot authentication failed: {e}. Check bot token in OctoFetch Settings."
+                  print(f"::error::{err}", file=sys.stderr)
+                  write_manifest([], err)
+                  sys.exit(1)
+
+              # Resolve entity (handle numerical ID and usernames)
+              entity = None
+              try:
+                  if target_chat.startswith("-") or target_chat.isdigit():
+                      entity = await client.get_entity(int(target_chat))
+                  else:
+                      clean_target = target_chat.lstrip("@").split("/")[-1]
+                      entity = await client.get_entity(clean_target)
+              except ChannelPrivateError:
+                  err = f"Target '{target_chat}' is private. The bot or account must be invited/added first."
+                  print(f"::error::{err}", file=sys.stderr)
+                  write_manifest([], err)
+                  sys.exit(1)
+              except Exception as e:
+                  err = f"Could not find or access target chat '{target_chat}': {e}. Ensure the username/ID is correct and the bot has joined."
+                  print(f"::error::{err}", file=sys.stderr)
+                  write_manifest([], err)
+                  sys.exit(1)
+
+              results = []
+              total_count = len(files_to_upload)
+
+              for idx, fpath in enumerate(files_to_upload, start=1):
+                  fname = os.path.basename(fpath)
+                  fsize = os.path.getsize(fpath)
+                  cap = caption_tmpl.replace("{name}", fname).replace("{file}", fname) if caption_tmpl else fname
+                  if total_count > 1:
+                      cap += f" [{idx}/{total_count}]"
+
+                  last_reported_pct = [0]
+                  def callback(uploaded, total):
+                      if total > 0:
+                          pct = int((uploaded / total) * 100)
+                          if pct >= last_reported_pct[0] + 10 or pct == 100:
+                              last_reported_pct[0] = pct
+                              print(f"  > Progress: {pct}% ({uploaded // (1024*1024)}/{total // (1024*1024)} MB)", flush=True)
+
+                  msg = None
+                  retry_count = 0
+                  max_retries = 3
+                  while retry_count < max_retries:
+                      try:
+                          if has_fast:
+                              print(f"Uploading [{idx}/{total_count}] with multi-connection engine: {fname} ({fsize / (1024*1024):.1f} MB)...", flush=True)
+                              try:
+                                  with open(fpath, "rb") as f:
+                                      uploaded_file = await FastTelethonhelper.upload_file(
+                                          client=client,
+                                          file=f,
+                                          name=fname,
+                                          progress_callback=callback
+                                      )
+                                  msg = await client.send_file(
+                                      entity,
+                                      uploaded_file,
+                                      caption=cap
+                                  )
+                              except Exception as ex:
+                                  print(f"Fast upload fallback: {ex}, using standard send_file...", flush=True)
+                                  msg = await client.send_file(
+                                      entity,
+                                      fpath,
+                                      caption=cap,
+                                      progress_callback=callback
+                                  )
+                          else:
+                              print(f"Uploading [{idx}/{total_count}]: {fname} ({fsize / (1024*1024):.1f} MB)...", flush=True)
+                              msg = await client.send_file(
+                                  entity,
+                                  fpath,
+                                  caption=cap,
+                                  progress_callback=callback
+                              )
+                          break
+                      except FloodWaitError as fwe:
+                          print(f"Telegram FloodWait: waiting {fwe.seconds} seconds...", flush=True)
+                          if fwe.seconds > 180:
+                              err = f"Telegram rate limit: FloodWait of {fwe.seconds}s required. Upload aborted."
+                              print(f"::error::{err}", file=sys.stderr)
+                              write_manifest(results, err)
+                              sys.exit(1)
+                          await asyncio.sleep(fwe.seconds + 1)
+                          retry_count += 1
+                      except ChatAdminRequiredError:
+                          err = f"Permission error: Bot or account must be an administrator in '{target_chat}' with 'Post Messages' permission."
+                          print(f"::error::{err}", file=sys.stderr)
+                          write_manifest(results, err)
+                          sys.exit(1)
+                      except ChatWriteForbiddenError:
+                          err = f"Write forbidden: Not allowed to send messages in '{target_chat}'. Check channel permissions."
+                          print(f"::error::{err}", file=sys.stderr)
+                          write_manifest(results, err)
+                          sys.exit(1)
+                      except FilePartTooBigError:
+                          err = f"File size limit exceeded for '{fname}'. Ensure auto-split is enabled in Settings."
+                          print(f"::error::{err}", file=sys.stderr)
+                          write_manifest(results, err)
+                          sys.exit(1)
+                      except Exception as ex:
+                          retry_count += 1
+                          if retry_count >= max_retries:
+                              err = f"Failed to upload '{fname}' after {max_retries} attempts: {ex}"
+                              print(f"::error::{err}", file=sys.stderr)
+                              write_manifest(results, err)
+                              sys.exit(1)
+                          print(f"Upload attempt {retry_count} failed ({ex}). Retrying in 5 seconds...", flush=True)
+                          await asyncio.sleep(5)
+
+                  post_url = ""
+                  try:
+                      if hasattr(entity, "username") and entity.username:
+                          post_url = f"https://t.me/{entity.username}/{msg.id}"
+                      elif target_chat.startswith("-100"):
+                          clean_id = target_chat[4:]
+                          post_url = f"https://t.me/c/{clean_id}/{msg.id}"
+                  except Exception:
+                      pass
+
+                  results.append({
+                      "name": fname,
+                      "size": fsize,
+                      "message_id": msg.id,
+                      "url": post_url or f"Telegram: message {msg.id}"
+                  })
+                  print(f"Uploaded: {fname} -> Message ID {msg.id}", flush=True)
+
+              await client.disconnect()
+              write_manifest(results)
+
+          asyncio.run(main())
+          PYEOF
+
+      - name: Commit links manifest
+        if: always()
+        env:
+          FOLDER: ${{ github.event.inputs.folder_name }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "OctoFetchBot"
+          git config user.email "bot@octofetch.local"
+          git config advice.updateSparsePath false
+
+          git add --sparse -- ".octofetch/telegram/$FOLDER/links.json"
+          if git diff --cached --quiet; then
+            echo "No links.json staged."
+            exit 0
+          fi
+          git commit -m "Telegram: $FOLDER links manifest"
+
+          for attempt in 1 2 3 4 5; do
+            git fetch origin >/dev/null 2>&1 || true
+            git pull --rebase origin "$(git rev-parse --abbrev-ref HEAD)" >/dev/null 2>&1 || true
+            if git push; then
+              echo "Manifest pushed on attempt $attempt"
+              exit 0
+            fi
+            sleep $((attempt * 5))
+          done
+          echo "::error::Failed to push links.json after 5 attempts"
+          exit 1
+
+      - name: Cleanup
+        if: always()
+        run: rm -rf source_file "${RUNNER_TEMP:-/tmp}/.telegram_creds.json" 2>/dev/null || true
