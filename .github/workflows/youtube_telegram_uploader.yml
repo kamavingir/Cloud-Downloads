@@ -1,4 +1,4 @@
-# OctoFetch-YouTubeTelegram-Version: 9
+# OctoFetch-YouTubeTelegram-Version: 12
 
 name: 'YouTube → Telegram Engine'
 
@@ -26,11 +26,6 @@ on:
         required: false
         type: string
         default: '1080p'
-      cookies:
-        description: 'Optional YouTube cookies in Netscape format, base64-encoded.'
-        required: false
-        type: string
-        default: ''
       max_mb:
         description: 'Refuse videos larger than this many MB. 0 means no limit.'
         required: false
@@ -45,26 +40,6 @@ on:
         required: false
         type: string
         default: 'bot'
-      telegram_bot_token:
-        description: 'Bot token (if worker_type is bot)'
-        required: false
-        type: string
-        default: ''
-      telegram_session:
-        description: 'Base64-encoded user session (if worker_type is account)'
-        required: false
-        type: string
-        default: ''
-      telegram_api_id:
-        description: 'Telegram API ID'
-        required: false
-        type: string
-        default: '16612056'
-      telegram_api_hash:
-        description: 'Telegram API Hash'
-        required: false
-        type: string
-        default: 'ae32caf162207865ff93b9b931b2ba54'
       telegram_caption:
         description: 'Custom message caption template'
         required: false
@@ -175,7 +150,7 @@ jobs:
           INPUT_FOLDER: ${{ github.event.inputs.folder_name }}
           INPUT_FORMAT: ${{ github.event.inputs.output_format }}
           INPUT_QUALITY: ${{ github.event.inputs.desired_quality }}
-          INPUT_COOKIES: ${{ github.event.inputs.cookies }}
+          INPUT_COOKIES: ${{ secrets.OCTOFETCH_YT_COOKIES }}
           INPUT_MAX_MB: ${{ github.event.inputs.max_mb }}
         run: |
           set -e
@@ -286,7 +261,7 @@ jobs:
 
           is_audio = FMT in ("mp3", "m4a", "opus", "wav")
           height = quality_height(QUALITY)
-          final_ext = "mp3" if FMT == "mp3" else ("m4a" if is_audio else "mp4")
+          final_ext = FMT if is_audio else "mp4"
 
           video_id = "video"
           m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", URL)
@@ -297,12 +272,13 @@ jobs:
           try:
               probe_cmd_init = [
                   sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-warnings",
-                  "--skip-download", "--print", "%(title)s", URL]
+                  "--skip-download", "--print", "%(title)s"]
               if clean_cookie_file and os.path.exists(clean_cookie_file):
                   probe_cmd_init += ["--cookies", clean_cookie_file]
+              probe_cmd_init += ["--", URL]
               probe_init = subprocess.run(
                   probe_cmd_init,
-                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
               if probe_init.returncode == 0 and probe_init.stdout.strip():
                   initial_title = probe_init.stdout.strip().splitlines()[0]
                   print(f"Title   : {initial_title}")
@@ -352,7 +328,7 @@ jobs:
                   c += ["--cookies", cookie_path]
               if postprocess:
                   c += postprocess
-              c.append(URL)
+              c += ["--", URL]
               res = subprocess.run(c, capture_output=True, text=True, encoding="utf-8", errors="replace")
               if res.returncode != 0 and not has_downloaded():
                   err_tail = "\n".join((res.stderr or "").splitlines()[-10:])
@@ -406,10 +382,14 @@ jobs:
           actual_height = 0
           fallbacks = []
           last_proc = None
+          last_cookie_err = ""
+          had_cookies = bool(clean_cookie_file and os.path.exists(clean_cookie_file))
 
           for idx, (label, client_list, cookie_path) in enumerate(strategies):
               print(f"\n=== Strategy {idx + 1}/{len(strategies)}: {label} ===")
               last_proc = run_ytdlp(client_list, cookie_path=cookie_path)
+              if cookie_path and last_proc and last_proc.returncode != 0 and (last_proc.stderr or "").strip():
+                  last_cookie_err = last_proc.stderr.strip()
               files = [f for f in os.listdir(".") if is_download_file(f)]
               if not files:
                   continue
@@ -436,16 +416,21 @@ jobs:
 
           if accepted_path is None:
               err = (last_proc.stderr or "").strip() if last_proc else "No output from downloader"
-              tail = "\n".join(err.splitlines()[-14:])
-              if "Sign in to confirm you" in err or "confirm you are not a bot" in err:
-                  die("YouTube asked to confirm you are not a bot (HTTP 403).", tail)
-              if "Private video" in err:
+              combined_err = last_cookie_err or err
+              tail = "\n".join(combined_err.splitlines()[-14:])
+              if "Sign in to confirm you" in combined_err or "confirm you are not a bot" in combined_err:
+                  if had_cookies:
+                      die("YouTube rejected the download (HTTP 403 / bot check). Your YouTube cookies may be expired or rotated — export fresh cookies from an Incognito window in Settings → YouTube.", tail)
+                  die("YouTube asked to confirm you are not a bot (HTTP 403). Add YouTube cookies in Settings → YouTube.", tail)
+              if "Private video" in combined_err:
                   die("This video is private.", tail)
-              if "members-only" in err.lower() or "join this channel" in err.lower():
+              if "members-only" in combined_err.lower() or "join this channel" in combined_err.lower():
                   die("This video is members-only. Supply valid YouTube cookies in Settings.", tail)
-              if "age-restricted" in err.lower() or "confirm your age" in err.lower():
+              if "age-restricted" in combined_err.lower() or "confirm your age" in combined_err.lower():
                   die("This video is age-restricted. Supply valid YouTube cookies in Settings.", tail)
-              if "403" in err:
+              if "403" in combined_err:
+                  if had_cookies:
+                      die("YouTube refused the video stream (HTTP 403). Your YouTube cookies may be expired — export fresh cookies in Settings → YouTube.", tail)
                   die("YouTube refused to serve the video stream (HTTP 403).", tail)
               die("Downloader could not fetch this video.", tail)
 
@@ -470,13 +455,14 @@ jobs:
                       "--js-runtimes", "node", "--remote-components", "ejs:github",
                       "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
                   ]
-                  if isinstance(deno_bin, str) and os.path.exists(deno_bin):
-                      probe_cmd += ["--js-runtimes", f"deno:{deno_bin}"]
+                  deno_bin_probe = shutil.which("deno") or os.path.expanduser("~/.deno/bin/deno")
+                  if isinstance(deno_bin_probe, str) and os.path.exists(deno_bin_probe):
+                      probe_cmd += ["--js-runtimes", f"deno:{deno_bin_probe}"]
                   if accepted_client:
                       probe_cmd += ["--extractor-args", f"youtube:player_client={title_client}"]
                   if clean_cookie_file and os.path.exists(clean_cookie_file):
                       probe_cmd += ["--cookies", clean_cookie_file]
-                  probe_cmd += ["--skip-download", "--print", "%(title)s", URL]
+                  probe_cmd += ["--skip-download", "--print", "%(title)s", "--", URL]
                   probe = subprocess.run(
                       probe_cmd,
                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
@@ -531,13 +517,25 @@ jobs:
 
       - name: Upload Media to Telegram
         env:
-          FOLDER: ${{ github.event.inputs.folder_name }}
+          FOLDER_INPUT: ${{ github.event.inputs.folder_name }}
           TARGET: ${{ github.event.inputs.telegram_target }}
           WORKER_TYPE: ${{ github.event.inputs.telegram_worker_type }}
           CAPTION: ${{ github.event.inputs.telegram_caption }}
           SPLIT_LIMIT_MB: ${{ github.event.inputs.telegram_split_limit_mb }}
+          TG_BOT_TOKEN: ${{ secrets.OCTOFETCH_TG_BOT_TOKEN }}
+          TG_SESSION: ${{ secrets.OCTOFETCH_TG_SESSION }}
+          TG_API_ID: ${{ secrets.OCTOFETCH_TG_API_ID }}
+          TG_API_HASH: ${{ secrets.OCTOFETCH_TG_API_HASH }}
         run: |
           set -euo pipefail
+
+          FOLDER=$(printf '%s' "$FOLDER_INPUT" | tr -c 'A-Za-z0-9._-' '_')
+          [ ${#FOLDER} -gt 100 ] && FOLDER="${FOLDER:0:100}"
+          if [ -z "$FOLDER" ] || [ "$FOLDER" = "." ] || [ "$FOLDER" = ".." ]; then
+            FOLDER="YT_$(date +%Y%m%d%H%M%S)"
+          fi
+          echo "FOLDER=$FOLDER" >> "$GITHUB_ENV"
+          export FOLDER
 
           python3 -u - <<'PYEOF'
           import os, sys, glob, json, math, base64, asyncio
@@ -550,32 +548,19 @@ jobs:
 
           folder = os.environ.get("FOLDER")
           target_chat = os.environ.get("TARGET", "").strip()
-          worker_type = os.environ.get("WORKER_TYPE", "bot").lower()
           caption_tmpl = os.environ.get("CAPTION", "").strip()
-          split_limit_mb = min(int(os.environ.get("SPLIT_LIMIT_MB", "2000")), 2000)
+          worker_type = os.environ.get("WORKER_TYPE", "bot").strip().lower()
+          split_limit_mb = max(1, min(int(os.environ.get("SPLIT_LIMIT_MB", "2000")), 4000))
 
-          # Securely load credentials from isolated temporary file
-          tmp_dir = os.environ.get("RUNNER_TEMP", "/tmp")
-          creds_file = os.path.join(tmp_dir, ".telegram_creds.json")
-          bot_token = ""
-          session_data = ""
-          api_id = 16612056
-          api_hash = "ae32caf162207865ff93b9b931b2ba54"
+          bot_token = os.environ.get("TG_BOT_TOKEN", "").strip()
+          tg_session = os.environ.get("TG_SESSION", "").strip()
+          raw_id = os.environ.get("TG_API_ID", "").strip()
+          api_id = int(raw_id) if raw_id else 0
+          api_hash = os.environ.get("TG_API_HASH", "").strip()
 
-          if os.path.exists(creds_file):
-              try:
-                  with open(creds_file, "r", encoding="utf-8") as f:
-                      creds = json.load(f)
-                  bot_token = creds.get("bot_token", "").strip()
-                  session_data = creds.get("session_data", "").strip()
-                  raw_id = creds.get("api_id", "").strip()
-                  if raw_id:
-                      api_id = int(raw_id)
-                  raw_hash = creds.get("api_hash", "").strip()
-                  if raw_hash:
-                      api_hash = raw_hash
-              except Exception as e:
-                  print(f"::warning::Could not load credentials: {e}")
+          if worker_type == "account" and not tg_session:
+              # Fall back to bot when the session secret is missing.
+              worker_type = "bot" if bot_token else worker_type
 
           # Dynamic splitting threshold & part sizing:
           # - Free account / Bot: 2 GB ceiling -> split into 1.9 GB (1900 MB) parts if > 2 GB
@@ -643,20 +628,42 @@ jobs:
                   with open(os.path.join(out_dir, "links.json"), "w", encoding="utf-8") as f:
                       json.dump(data, f, indent=2)
 
-              if not bot_token:
-                  err = "No Telegram bot token found. Please add a Bot Token in OctoFetch Settings."
-                  print(f"::error::{err}", file=sys.stderr)
-                  write_manifest([], err)
-                  sys.exit(1)
+              if worker_type == "account":
+                  if not tg_session:
+                      err = "No Telegram account session found. Please re-login the account in OctoFetch Settings."
+                      print(f"::error::{err}", file=sys.stderr)
+                      write_manifest([], err)
+                      sys.exit(1)
+                  if not api_id or not api_hash:
+                      err = "Telegram API ID / API Hash are required for account uploads. Set them in OctoFetch Settings."
+                      print(f"::error::{err}", file=sys.stderr)
+                      write_manifest([], err)
+                      sys.exit(1)
+                  try:
+                      client = TelegramClient(StringSession(tg_session), api_id, api_hash)
+                      await client.connect()
+                      if not await client.is_user_authorized():
+                          raise RuntimeError("Session is no longer authorized.")
+                  except Exception as e:
+                      err = f"Telegram account authentication failed: {e}. Re-login the account in OctoFetch Settings."
+                      print(f"::error::{err}", file=sys.stderr)
+                      write_manifest([], err)
+                      sys.exit(1)
+              else:
+                  if not bot_token:
+                      err = "No Telegram bot token found. Please add a Bot Token in OctoFetch Settings."
+                      print(f"::error::{err}", file=sys.stderr)
+                      write_manifest([], err)
+                      sys.exit(1)
 
-              try:
-                  client = TelegramClient(StringSession(), api_id, api_hash)
-                  await client.start(bot_token=bot_token)
-              except Exception as e:
-                  err = f"Telegram Bot authentication failed: {e}. Check bot token in OctoFetch Settings."
-                  print(f"::error::{err}", file=sys.stderr)
-                  write_manifest([], err)
-                  sys.exit(1)
+                  try:
+                      client = TelegramClient(StringSession(), api_id or 16612056, api_hash or "00000000000000000000000000000000")
+                      await client.start(bot_token=bot_token)
+                  except Exception as e:
+                      err = f"Telegram Bot authentication failed: {e}. Check bot token in OctoFetch Settings."
+                      print(f"::error::{err}", file=sys.stderr)
+                      write_manifest([], err)
+                      sys.exit(1)
 
               entity = None
               try:
@@ -791,8 +798,6 @@ jobs:
 
       - name: Commit links manifest
         if: always()
-        env:
-          FOLDER: ${{ github.event.inputs.folder_name }}
         run: |
           set -euo pipefail
 
@@ -809,7 +814,7 @@ jobs:
 
           for attempt in 1 2 3 4 5; do
             git fetch origin >/dev/null 2>&1 || true
-            git pull --rebase origin "$(git rev-parse --abbrev-ref HEAD)" >/dev/null 2>&1 || true
+            git pull --rebase origin "$(git rev-parse --abbrev-ref HEAD)" >/dev/null 2>&1 || git rebase --abort >/dev/null 2>&1 || true
             if git push; then
               echo "Manifest pushed on attempt $attempt"
               exit 0
@@ -821,4 +826,4 @@ jobs:
 
       - name: Cleanup
         if: always()
-        run: rm -rf output_media 2>/dev/null || true
+        run: rm -rf output_media yt_cookies*.txt "${RUNNER_TEMP:-/tmp}/.telegram_creds.json" 2>/dev/null || true
