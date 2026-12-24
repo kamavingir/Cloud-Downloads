@@ -1,4 +1,4 @@
-# OctoFetch-YouTubeRelease-Version: 21
+# OctoFetch-YouTubeRelease-Version: 22
 
 name: 'YouTube to GitHub Release Engine'
 
@@ -70,23 +70,13 @@ jobs:
             .octofetch
           sparse-checkout-cone-mode: false
 
-      - name: Start PO-Token Provider (Docker)
-        run: |
-          docker run --name bgutil-provider -d --restart always -p 127.0.0.1:4416:4416 brainicism/bgutil-ytdlp-pot-provider
-          for i in {1..30}; do
-            if curl -s http://127.0.0.1:4416/ping >/dev/null 2>&1; then
-              echo "PO-Token Provider is ready."
-              break
-            fi
-            echo "Waiting for PO-Token Provider..."
-            sleep 1
-          done
-
       - name: Install Dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y zip curl python3 python3-pip ffmpeg
-          pip3 install --quiet -U "yt-dlp[default]" yt-dlp-ejs bgutil-ytdlp-pot-provider
+          # Nightly is REQUIRED: stable yt-dlp releases currently fail YouTube
+          # extraction ("Sign in to confirm you're not a bot" for all clients).
+          pip3 install --quiet --pre -U "yt-dlp[default,curl-cffi]" yt-dlp-ejs
 
       - name: Install Deno Runtime
         continue-on-error: true
@@ -102,6 +92,34 @@ jobs:
           done
           echo "::warning::Deno install failed after retries; yt-dlp will fall back to Node/EJS runtime."
 
+      # PO-Token provider: the grqz bgptp fork is the only actively working
+      # provider as of Dec 2026 (the legacy bgutil docker image + PyPI plugin
+      # are confirmed broken by yt-dlp maintainers). It is not on PyPI/Docker
+      # Hub, so it is set up from source with the "script" method: yt-dlp
+      # spawns the generator via Deno on demand.
+      - name: Setup PO-Token Provider (bgptp)
+        continue-on-error: true
+        run: |
+          set -e
+          export PATH="$HOME/.deno/bin:$PATH"
+          for branch in refactor master; do
+            if git clone --depth 1 --single-branch --branch "$branch" https://github.com/grqz/yt-dlp-bgptp.git "$HOME/yt-dlp-bgptp" 2>/dev/null; then
+              echo "Cloned yt-dlp-bgptp ($branch branch)."
+              break
+            fi
+          done
+          if [ ! -d "$HOME/yt-dlp-bgptp/plugin" ]; then
+            echo "::warning::Could not clone yt-dlp-bgptp; downloads will run without PO tokens."
+            exit 0
+          fi
+          cd "$HOME/yt-dlp-bgptp/server"
+          deno install --frozen --allow-scripts
+          mkdir -p build/vm
+          deno task d-build
+          echo "BGPTP_HOME=$HOME/yt-dlp-bgptp" >> "$GITHUB_ENV"
+          echo "bgptp provider ready at $HOME/yt-dlp-bgptp"
+
+
       - name: Verify YouTube tools
         run: |
           set -e
@@ -110,7 +128,11 @@ jobs:
           deno --version || true
           python3 -m yt_dlp --version
           python3 -c "import yt_dlp; print('yt_dlp import ok')"
-          curl -s http://127.0.0.1:4416/ping || echo "Warning: POT provider ping failed"
+          if [ -n "$BGPTP_HOME" ]; then
+            echo "bgptp provider configured at $BGPTP_HOME"
+          else
+            echo "::warning::BGPTP_HOME not set; running without PO-Token provider."
+          fi
 
       - name: Download video
         env:
@@ -145,6 +167,15 @@ jobs:
           CHUNK_LIMIT_MB = int(os.environ.get("INPUT_MAX_MB", "0") or 0)
 
           cookies_file = None
+          # Browser TLS impersonation (curl_cffi) materially reduces YouTube
+          # 403/botgate failures from datacenter IPs.
+          has_impersonation = False
+          try:
+              import curl_cffi  # noqa: F401
+              has_impersonation = True
+          except ImportError:
+              pass
+
           clean_cookie_file = None
           stripped_cookie_file = None
 
@@ -283,8 +314,16 @@ jobs:
                   "--retries", "5",
                   "--fragment-retries", "5",
                   "--socket-timeout", "30",
-                  "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
               ]
+              bgptp_home = os.environ.get("BGPTP_HOME", "")
+              if bgptp_home and os.path.isdir(os.path.join(bgptp_home, "plugin")):
+                  c += [
+                      "--plugin-dirs", bgptp_home,
+                      "--extractor-args",
+                      f"youtubepot-bgscript:server_home={os.path.join(bgptp_home, 'server')}",
+                  ]
+              if has_impersonation:
+                  c += ["--impersonate", "chrome"]
               if client_list:
                   c += ["--extractor-args", f"youtube:player_client={client_list}"]
               c += [
@@ -340,17 +379,25 @@ jobs:
 
           strategies = []
           if clean_cookie_file and os.path.exists(clean_cookie_file):
-              strategies.append(("cookies: web_safari", "web_safari", clean_cookie_file))
-              strategies.append(("cookies: default", None, clean_cookie_file))
-              strategies.append(("cookies: web,web_creator", "web,web_creator", clean_cookie_file))
+              # Rolling session tokens (*PSIDTS/*SIDCC) are rotated by YouTube
+              # while the user keeps browsing, which makes the whole cookie jar
+              # "no longer valid" for yt-dlp. Try the stripped jar FIRST, then
+              # the full jar as a fallback.
               stripped_cookie_file = os.path.join(os.getcwd(), "yt_cookies_stripped.txt")
               if sanitize_cookie_file(cookies_file, stripped_cookie_file, strip_rolling=True):
-                  strategies.append(("stripped cookies: web_safari", "web_safari", stripped_cookie_file))
                   strategies.append(("stripped cookies: default", None, stripped_cookie_file))
+                  strategies.append(("stripped cookies: mweb", "mweb", stripped_cookie_file))
+                  strategies.append(("stripped cookies: web_safari", "web_safari", stripped_cookie_file))
+                  strategies.append(("stripped cookies: tv_simply", "tv_simply", stripped_cookie_file))
+              strategies.append(("cookies: default", None, clean_cookie_file))
+              strategies.append(("cookies: mweb", "mweb", clean_cookie_file))
+              strategies.append(("cookies: web_safari", "web_safari", clean_cookie_file))
+              strategies.append(("cookies: web,web_creator", "web,web_creator", clean_cookie_file))
               strategies.append(("cookies: web_embedded,mweb", "web_embedded,mweb", clean_cookie_file))
           strategies.append(("anonymous: default", None, None))
+          strategies.append(("anonymous: mweb", "mweb", None))
           strategies.append(("anonymous: web,web_creator", "web,web_creator", None))
-          strategies.append(("anonymous: ios,web", "ios,web", None))
+          strategies.append(("anonymous: tv_simply", "tv_simply", None))
           strategies.append(("anonymous: web_embedded,mweb", "web_embedded,mweb", None))
 
           accepted_path = None
@@ -435,8 +482,14 @@ jobs:
                   probe_cmd = [
                       sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-warnings",
                       "--js-runtimes", "deno", "--js-runtimes", "node", "--remote-components", "ejs:github",
-                      "--extractor-args", "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416",
                   ]
+                  bgptp_home = os.environ.get("BGPTP_HOME", "")
+                  if bgptp_home and os.path.isdir(os.path.join(bgptp_home, "plugin")):
+                      probe_cmd += [
+                          "--plugin-dirs", bgptp_home,
+                          "--extractor-args",
+                          f"youtubepot-bgscript:server_home={os.path.join(bgptp_home, 'server')}",
+                      ]
                   if accepted_client:
                       probe_cmd += ["--extractor-args", f"youtube:player_client={title_client}"]
                   if clean_cookie_file and os.path.exists(clean_cookie_file):
