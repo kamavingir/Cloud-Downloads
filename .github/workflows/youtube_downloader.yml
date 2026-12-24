@@ -1,4 +1,4 @@
-# OctoFetch-YouTube-Version: 20
+# OctoFetch-YouTube-Version: 21
 
 name: 'YouTube Download Engine'
 
@@ -29,11 +29,6 @@ on:
         required: false
         type: string
         default: "45M"
-      cookies:
-        description: 'Optional YouTube cookies in Netscape format, base64-encoded. Only needed for age-restricted, members-only or region-locked videos.'
-        required: false
-        type: string
-        default: ''
       max_mb:
         description: 'Refuse videos larger than this many MB. 0 means no limit.'
         required: false
@@ -86,8 +81,20 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y zip curl python3 python3-pip ffmpeg
           pip3 install --quiet -U "yt-dlp[default]" yt-dlp-ejs bgutil-ytdlp-pot-provider
-          curl -fsSL https://deno.land/install.sh | sh
-          echo "$HOME/.deno/bin" >> $GITHUB_PATH
+
+      - name: Install Deno Runtime
+        continue-on-error: true
+        run: |
+          for i in 1 2 3 4 5; do
+            if curl -fsSL --retry 3 --retry-delay 2 https://deno.land/install.sh | sh; then
+              echo "$HOME/.deno/bin" >> $GITHUB_PATH
+              echo "Deno installed successfully."
+              exit 0
+            fi
+            echo "Deno install attempt $i failed, retrying in 3s..."
+            sleep 3
+          done
+          echo "::warning::Deno install failed after retries; yt-dlp will fall back to Node/EJS runtime."
 
       # Health check: fail here with a clear message if the tools are not usable,
       # rather than partway through a download.
@@ -106,7 +113,7 @@ jobs:
           INPUT_URL: ${{ github.event.inputs.video_url }}
           INPUT_FORMAT: ${{ github.event.inputs.output_format }}
           INPUT_QUALITY: ${{ github.event.inputs.desired_quality }}
-          INPUT_COOKIES: ${{ github.event.inputs.cookies }}
+          INPUT_COOKIES: ${{ secrets.OCTOFETCH_YT_COOKIES }}
           INPUT_MAX_MB: ${{ github.event.inputs.max_mb }}
         run: |
           python3 << 'EOF'
@@ -220,7 +227,7 @@ jobs:
 
           is_audio = FMT in ("mp3", "m4a", "opus", "wav")
           height = quality_height(QUALITY)
-          final_ext = "mp3" if FMT == "mp3" else ("m4a" if is_audio else "mp4")
+          final_ext = FMT if is_audio else "mp4"
 
           video_id = "video"
           m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})", URL)
@@ -232,12 +239,13 @@ jobs:
           try:
               probe_cmd_init = [
                   sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-warnings",
-                  "--skip-download", "--print", "%(title)s", URL]
+                  "--skip-download", "--print", "%(title)s"]
               if clean_cookie_file and os.path.exists(clean_cookie_file):
                   probe_cmd_init += ["--cookies", clean_cookie_file]
+              probe_cmd_init += ["--", URL]
               probe_init = subprocess.run(
                   probe_cmd_init,
-                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
               if probe_init.returncode == 0 and probe_init.stdout.strip():
                   initial_title = probe_init.stdout.strip().splitlines()[0]
                   print(f"Title   : {initial_title}")
@@ -289,7 +297,7 @@ jobs:
                   c += ["--cookies", cookie_path]
               if postprocess:
                   c += postprocess
-              c.append(URL)
+              c += ["--", URL]
               res = subprocess.run(c, capture_output=True, text=True, encoding="utf-8", errors="replace")
               if res.returncode != 0 and not has_downloaded():
                   err_tail = "\n".join((res.stderr or "").splitlines()[-10:])
@@ -346,6 +354,8 @@ jobs:
           actual_height = 0
           fallbacks = []
           last_proc = None
+          last_cookie_err = ""
+          had_cookies = bool(clean_cookie_file and os.path.exists(clean_cookie_file))
 
           # Run every strategy until one delivers the REQUESTED quality. A client
           # that succeeds but only yields a low-res stream (e.g. YouTube's
@@ -354,6 +364,8 @@ jobs:
           for idx, (label, client_list, cookie_path) in enumerate(strategies):
               print(f"\n=== Strategy {idx + 1}/{len(strategies)}: {label} ===")
               last_proc = run_ytdlp(client_list, cookie_path=cookie_path)
+              if cookie_path and last_proc and last_proc.returncode != 0 and (last_proc.stderr or "").strip():
+                  last_cookie_err = last_proc.stderr.strip()
               files = [f for f in os.listdir(".") if is_download_file(f)]
               if not files:
                   continue
@@ -382,16 +394,21 @@ jobs:
 
           if accepted_path is None:
               err = (last_proc.stderr or "").strip() if last_proc else "No output from downloader"
-              tail = "\n".join(err.splitlines()[-14:])
-              if "Sign in to confirm you" in err or "confirm you are not a bot" in err:
-                  die("YouTube asked to confirm you are not a bot (HTTP 403).", tail)
-              if "Private video" in err:
+              combined_err = last_cookie_err or err
+              tail = "\n".join(combined_err.splitlines()[-14:])
+              if "Sign in to confirm you" in combined_err or "confirm you are not a bot" in combined_err:
+                  if had_cookies:
+                      die("YouTube rejected the download (HTTP 403 / bot check). Your YouTube cookies may be expired or rotated — export fresh cookies from an Incognito window in Settings → YouTube.", tail)
+                  die("YouTube asked to confirm you are not a bot (HTTP 403). Add YouTube cookies in Settings → YouTube.", tail)
+              if "Private video" in combined_err:
                   die("This video is private.", tail)
-              if "members-only" in err.lower() or "join this channel" in err.lower():
+              if "members-only" in combined_err.lower() or "join this channel" in combined_err.lower():
                   die("This video is members-only. Supply valid YouTube cookies in Settings.", tail)
-              if "age-restricted" in err.lower() or "confirm your age" in err.lower():
+              if "age-restricted" in combined_err.lower() or "confirm your age" in combined_err.lower():
                   die("This video is age-restricted. Supply valid YouTube cookies in Settings.", tail)
-              if "403" in err:
+              if "403" in combined_err:
+                  if had_cookies:
+                      die("YouTube refused the video stream (HTTP 403). Your YouTube cookies may be expired — export fresh cookies in Settings → YouTube.", tail)
                   die("YouTube refused to serve the video stream (HTTP 403).", tail)
               die("Downloader could not fetch this video.", tail)
 
@@ -420,7 +437,7 @@ jobs:
                       probe_cmd += ["--extractor-args", f"youtube:player_client={title_client}"]
                   if clean_cookie_file and os.path.exists(clean_cookie_file):
                       probe_cmd += ["--cookies", clean_cookie_file]
-                  probe_cmd += ["--skip-download", "--print", "%(title)s", URL]
+                  probe_cmd += ["--skip-download", "--print", "%(title)s", "--", URL]
                   probe = subprocess.run(
                       probe_cmd,
                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
@@ -458,12 +475,14 @@ jobs:
               fh.write(f"{final}\n{filename}\n{title}")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"filename={filename}\n")
-              fh.write(f"title={title}\n")
+              import uuid
+              delim = f"EOF_OUT_{uuid.uuid4().hex}"
+              fh.write(f"filename<<{delim}\n{filename}\n{delim}\n")
+              fh.write(f"title<<{delim}\n{title}\n{delim}\n")
 
-          if cookies_file and os.path.exists(cookies_file):
-              os.remove(cookies_file)
-              print("Removed the temporary cookie file.")
+          for cf in (cookies_file, clean_cookie_file, stripped_cookie_file):
+              if cf and os.path.exists(cf):
+                  os.remove(cf)
           EOF
 
       - name: Stage the file
@@ -488,10 +507,12 @@ jobs:
 
           FOLDER=$(printf '%s' "$FOLDER_INPUT" | tr -c 'A-Za-z0-9._-' '_')
           [ ${#FOLDER} -gt 100 ] && FOLDER="${FOLDER:0:100}"
-          [ -z "$FOLDER" ] && FOLDER="YT_$(date +%Y%m%d%H%M%S)"
+          if [ -z "$FOLDER" ] || [ "$FOLDER" = "." ] || [ "$FOLDER" = ".." ]; then
+            FOLDER="YT_$(date +%Y%m%d%H%M%S)"
+          fi
           echo "FOLDER=$FOLDER" >> "$GITHUB_ENV"
 
-          FILENAME=$(ls temp_download/)
+          FILENAME=$(sed -n '2p' .download_info)
           mkdir -p wrap_dir
           mv "temp_download/$FILENAME" "wrap_dir/$FILENAME"
           (
@@ -538,7 +559,7 @@ jobs:
             local label="$1"
             for attempt in 1 2 3 4 5 6 7; do
               git fetch origin >/dev/null 2>&1 || true
-              git pull --rebase origin "$(git rev-parse --abbrev-ref HEAD)" >/dev/null 2>&1 || true
+              git pull --rebase origin "$(git rev-parse --abbrev-ref HEAD)" >/dev/null 2>&1 || git rebase --abort >/dev/null 2>&1 || true
               if git push; then
                 echo "  OK $label pushed on attempt $attempt"
                 return 0
@@ -575,4 +596,4 @@ jobs:
 
       - name: Cleanup
         if: always()
-        run: rm -rf temp_download wrap_dir .download_info *.zip 2>/dev/null || true
+        run: rm -rf temp_download wrap_dir .download_info *.zip yt_cookies*.txt 2>/dev/null || true
