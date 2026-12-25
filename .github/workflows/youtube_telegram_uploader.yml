@@ -1,4 +1,4 @@
-# OctoFetch-YouTubeTelegram-Version: 13
+# OctoFetch-YouTubeTelegram-Version: 15
 
 name: 'YouTube → Telegram Engine'
 
@@ -35,18 +35,13 @@ on:
         description: 'Destination channel/group ID or username (e.g. @mychannel or -1001234567890)'
         required: true
         type: string
-      telegram_worker_type:
-        description: 'bot or account'
-        required: false
-        type: string
-        default: 'bot'
       telegram_caption:
         description: 'Custom message caption template'
         required: false
         type: string
         default: ''
       telegram_split_limit_mb:
-        description: 'Maximum file size in MB before splitting (e.g. 2000 for bots/standard, 4000 for premium)'
+        description: 'Maximum file size in MB before splitting (bot uploads are capped at 2000 MB)'
         required: false
         type: string
         default: '2000'
@@ -65,40 +60,20 @@ jobs:
     steps:
 
       - name: Secure & mask credentials
+        env:
+          TG_BOT_TOKEN: ${{ secrets.OCTOFETCH_TG_BOT_TOKEN }}
         run: |
           set +x
           python3 - <<'PYEOF'
-          import os, json, sys
+          import os
 
-          event_path = os.environ.get("GITHUB_EVENT_PATH")
-          inputs = {}
-          if event_path and os.path.exists(event_path):
-              try:
-                  with open(event_path, "r", encoding="utf-8") as f:
-                      event = json.load(f)
-                  inputs = event.get("inputs", {})
-              except Exception:
-                  pass
+          # Register the bot token with the GitHub Actions mask engine so it
+          # is redacted to *** in ALL logs.
+          token = os.environ.get("TG_BOT_TOKEN", "").strip()
+          if token and len(token) > 2:
+              print(f"::add-mask::{token}")
 
-          # 1. Register secrets with GitHub Actions mask engine (redacts to *** in ALL logs)
-          for key in ["telegram_bot_token", "telegram_session", "telegram_api_hash", "telegram_api_id", "cookies"]:
-              val = str(inputs.get(key, "")).strip()
-              if val and len(val) > 2:
-                  print(f"::add-mask::{val}")
-
-          # 2. Write to isolated, protected credentials file in runner temp directory
-          tmp_dir = os.environ.get("RUNNER_TEMP", "/tmp")
-          creds_file = os.path.join(tmp_dir, ".telegram_creds.json")
-          creds = {
-              "bot_token": str(inputs.get("telegram_bot_token", "")).strip(),
-              "session_data": str(inputs.get("telegram_session", "")).strip(),
-              "api_id": str(inputs.get("telegram_api_id", "16612056")).strip(),
-              "api_hash": str(inputs.get("telegram_api_hash", "ae32caf162207865ff93b9b931b2ba54")).strip(),
-          }
-          with open(creds_file, "w", encoding="utf-8") as f:
-              json.dump(creds, f)
-          os.chmod(creds_file, 0o600)
-          print("Sensitive credentials and cookies registered with runner mask engine.")
+          print("Sensitive credentials registered with runner mask engine.")
           PYEOF
 
       - name: Checkout (sparse, fast)
@@ -568,11 +543,9 @@ jobs:
         env:
           FOLDER_INPUT: ${{ github.event.inputs.folder_name }}
           TARGET: ${{ github.event.inputs.telegram_target }}
-          WORKER_TYPE: ${{ github.event.inputs.telegram_worker_type }}
           CAPTION: ${{ github.event.inputs.telegram_caption }}
           SPLIT_LIMIT_MB: ${{ github.event.inputs.telegram_split_limit_mb }}
           TG_BOT_TOKEN: ${{ secrets.OCTOFETCH_TG_BOT_TOKEN }}
-          TG_SESSION: ${{ secrets.OCTOFETCH_TG_SESSION }}
           TG_API_ID: ${{ secrets.OCTOFETCH_TG_API_ID }}
           TG_API_HASH: ${{ secrets.OCTOFETCH_TG_API_HASH }}
         run: |
@@ -598,30 +571,19 @@ jobs:
           folder = os.environ.get("FOLDER")
           target_chat = os.environ.get("TARGET", "").strip()
           caption_tmpl = os.environ.get("CAPTION", "").strip()
-          worker_type = os.environ.get("WORKER_TYPE", "bot").strip().lower()
-          split_limit_mb = max(1, min(int(os.environ.get("SPLIT_LIMIT_MB", "2000")), 4000))
+          split_limit_mb = max(1, min(int(os.environ.get("SPLIT_LIMIT_MB", "2000")), 2000))
 
           bot_token = os.environ.get("TG_BOT_TOKEN", "").strip()
-          tg_session = os.environ.get("TG_SESSION", "").strip()
-          raw_id = os.environ.get("TG_API_ID", "").strip()
-          api_id = int(raw_id) if raw_id else 0
+          api_id_raw = os.environ.get("TG_API_ID", "").strip()
           api_hash = os.environ.get("TG_API_HASH", "").strip()
 
-          if worker_type == "account" and not tg_session:
-              # Fall back to bot when the session secret is missing.
-              worker_type = "bot" if bot_token else worker_type
-
-          # Dynamic splitting threshold & part sizing:
-          # - Free account / Bot: 2 GB ceiling -> split into 1.9 GB (1900 MB) parts if > 2 GB
-          # - Premium account: 4 GB ceiling -> split into 3.9 GB (3900 MB) parts if > 4 GB
-          if split_limit_mb >= 3000:
-              threshold_bytes = 4000 * 1024 * 1024
-              part_size_bytes = 3900 * 1024 * 1024
-              policy_name = "Premium (Threshold: 4 GB, Part size: 3.9 GB)"
-          else:
-              threshold_bytes = 2000 * 1024 * 1024
-              part_size_bytes = 1900 * 1024 * 1024
-              policy_name = "Free Account / Bot (Threshold: 2 GB, Part size: 1.9 GB)"
+          # Bot-only upload over MTProto. The user's own API ID / API Hash
+          # (my.telegram.org) are required alongside the bot token; bots can
+          # send files up to 2 GB per message, so larger files are split into
+          # 1.9 GB parts.
+          threshold_bytes = 2000 * 1024 * 1024
+          part_size_bytes = 1900 * 1024 * 1024
+          policy_name = "Bot (Threshold: 2 GB, Part size: 1.9 GB)"
 
           print(f"Telegram auto-split policy: {policy_name}", flush=True)
 
@@ -677,42 +639,32 @@ jobs:
                   with open(os.path.join(out_dir, "links.json"), "w", encoding="utf-8") as f:
                       json.dump(data, f, indent=2)
 
-              if worker_type == "account":
-                  if not tg_session:
-                      err = "No Telegram account session found. Please re-login the account in OctoFetch Settings."
-                      print(f"::error::{err}", file=sys.stderr)
-                      write_manifest([], err)
-                      sys.exit(1)
-                  if not api_id or not api_hash:
-                      err = "Telegram API ID / API Hash are required for account uploads. Set them in OctoFetch Settings."
-                      print(f"::error::{err}", file=sys.stderr)
-                      write_manifest([], err)
-                      sys.exit(1)
-                  try:
-                      client = TelegramClient(StringSession(tg_session), api_id, api_hash)
-                      await client.connect()
-                      if not await client.is_user_authorized():
-                          raise RuntimeError("Session is no longer authorized.")
-                  except Exception as e:
-                      err = f"Telegram account authentication failed: {e}. Re-login the account in OctoFetch Settings."
-                      print(f"::error::{err}", file=sys.stderr)
-                      write_manifest([], err)
-                      sys.exit(1)
-              else:
-                  if not bot_token:
-                      err = "No Telegram bot token found. Please add a Bot Token in OctoFetch Settings."
-                      print(f"::error::{err}", file=sys.stderr)
-                      write_manifest([], err)
-                      sys.exit(1)
+              if not bot_token:
+                  err = "No Telegram bot token found. Please add a Bot Token in OctoFetch Settings."
+                  print(f"::error::{err}", file=sys.stderr)
+                  write_manifest([], err)
+                  sys.exit(1)
 
-                  try:
-                      client = TelegramClient(StringSession(), api_id or 16612056, api_hash or "00000000000000000000000000000000")
-                      await client.start(bot_token=bot_token)
-                  except Exception as e:
-                      err = f"Telegram Bot authentication failed: {e}. Check bot token in OctoFetch Settings."
-                      print(f"::error::{err}", file=sys.stderr)
-                      write_manifest([], err)
-                      sys.exit(1)
+              if not api_id_raw.isdigit() or int(api_id_raw) <= 0:
+                  err = "Telegram API ID is missing or invalid. Set your API ID and API Hash in OctoFetch Settings > Telegram (get them from my.telegram.org)."
+                  print(f"::error::{err}", file=sys.stderr)
+                  write_manifest([], err)
+                  sys.exit(1)
+
+              if len(api_hash) != 32 or any(c not in "0123456789abcdefABCDEF" for c in api_hash):
+                  err = "Telegram API Hash is missing or invalid. Set your API ID and API Hash in OctoFetch Settings > Telegram (get them from my.telegram.org)."
+                  print(f"::error::{err}", file=sys.stderr)
+                  write_manifest([], err)
+                  sys.exit(1)
+
+              try:
+                  client = TelegramClient(StringSession(), int(api_id_raw), api_hash)
+                  await client.start(bot_token=bot_token)
+              except Exception as e:
+                  err = f"Telegram Bot authentication failed: {e}. Check the bot token and Telegram API ID / API Hash in OctoFetch Settings."
+                  print(f"::error::{err}", file=sys.stderr)
+                  write_manifest([], err)
+                  sys.exit(1)
 
               entity = None
               try:
@@ -722,7 +674,7 @@ jobs:
                       clean_target = target_chat.lstrip("@").split("/")[-1]
                       entity = await client.get_entity(clean_target)
               except ChannelPrivateError:
-                  err = f"Target '{target_chat}' is private. The bot or account must be invited/added first."
+                  err = f"Target '{target_chat}' is private. The bot must be added as an administrator first."
                   print(f"::error::{err}", file=sys.stderr)
                   write_manifest([], err)
                   sys.exit(1)
@@ -797,7 +749,7 @@ jobs:
                           await asyncio.sleep(fwe.seconds + 1)
                           retry_count += 1
                       except ChatAdminRequiredError:
-                          err = f"Permission error: Bot or account must be an administrator in '{target_chat}' with 'Post Messages' permission."
+                          err = f"Permission error: The bot must be an administrator in '{target_chat}' with 'Post Messages' permission."
                           print(f"::error::{err}", file=sys.stderr)
                           write_manifest(results, err)
                           sys.exit(1)
