@@ -1,4 +1,4 @@
-# OctoFetch-YouTubeTelegram-Version: 15
+# OctoFetch-YouTubeTelegram-Version: 16
 
 name: 'YouTube → Telegram Engine'
 
@@ -179,10 +179,10 @@ jobs:
               pass
 
           clean_cookie_file = None
-          stripped_cookie_file = None
 
           def die(message, detail=""):
-              for cf in (cookies_file, clean_cookie_file, stripped_cookie_file):
+              persist_latest_cookies()
+              for cf in (cookies_file, clean_cookie_file):
                   if cf and os.path.exists(cf):
                       try:
                           os.remove(cf)
@@ -206,7 +206,7 @@ jobs:
                       return floor
               return 144
 
-          def sanitize_cookie_file(src_path, dst_path, strip_rolling=False):
+          def sanitize_cookie_file(src_path, dst_path):
               if not src_path or not os.path.exists(src_path):
                   return False
               with open(src_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -228,8 +228,6 @@ jobs:
                       parts = re.split(r"\s+", s)
                   if len(parts) >= 7:
                       cname = parts[5].strip()
-                      if strip_rolling and any(k in cname for k in ("PSIDTS", "SIDCC")):
-                          continue
                       cleaned_row = "\t".join([p.strip() for p in parts[:6]] + ["\t".join(parts[6:]).strip()])
                       out_lines.append(cleaned_row + "\n")
                       kept += 1
@@ -240,6 +238,16 @@ jobs:
                   return True
               return False
 
+          def persist_latest_cookies():
+              src = clean_cookie_file if clean_cookie_file and os.path.exists(clean_cookie_file) else cookies_file
+              if src and os.path.exists(src):
+                  try:
+                      dst = os.path.join(os.getcwd(), "yt_cookies_latest.txt")
+                      shutil.copyfile(src, dst)
+                      os.chmod(dst, 0o600)
+                  except OSError:
+                      pass
+
           if COOKIES_B64:
               try:
                   raw = base64.b64decode(COOKIES_B64, validate=True).decode("utf-8")
@@ -248,7 +256,7 @@ jobs:
                       fh.write(raw if raw.endswith("\n") else raw + "\n")
                   os.chmod(cookies_file, 0o600)
                   clean_cookie_file = os.path.join(os.getcwd(), "yt_cookies_clean.txt")
-                  if sanitize_cookie_file(cookies_file, clean_cookie_file, strip_rolling=False):
+                  if sanitize_cookie_file(cookies_file, clean_cookie_file):
                       print("Validated and formatted YouTube cookies.")
                   else:
                       clean_cookie_file = cookies_file
@@ -374,16 +382,10 @@ jobs:
 
           strategies = []
           if clean_cookie_file and os.path.exists(clean_cookie_file):
-              # Rolling session tokens (*PSIDTS/*SIDCC) are rotated by YouTube
-              # while the user keeps browsing, which makes the whole cookie jar
-              # "no longer valid" for yt-dlp. Try the stripped jar FIRST, then
-              # the full jar as a fallback.
-              stripped_cookie_file = os.path.join(os.getcwd(), "yt_cookies_stripped.txt")
-              if sanitize_cookie_file(cookies_file, stripped_cookie_file, strip_rolling=True):
-                  strategies.append(("stripped cookies: default", None, stripped_cookie_file))
-                  strategies.append(("stripped cookies: mweb", "mweb", stripped_cookie_file))
-                  strategies.append(("stripped cookies: web_safari", "web_safari", stripped_cookie_file))
-                  strategies.append(("stripped cookies: tv_simply", "tv_simply", stripped_cookie_file))
+              # Keep the FULL cookie jar (including rolling *PSIDTS/*SIDCC
+              # tokens). yt-dlp rotates those tokens and writes the updated
+              # jar back to clean_cookie_file; stripping them makes YouTube
+              # reject the session ("cookies are no longer valid").
               strategies.append(("cookies: default", None, clean_cookie_file))
               strategies.append(("cookies: mweb", "mweb", clean_cookie_file))
               strategies.append(("cookies: web_safari", "web_safari", clean_cookie_file))
@@ -530,7 +532,8 @@ jobs:
                   except OSError:
                       pass
 
-          for tmp_c in [cookies_file, clean_cookie_file, os.path.join(os.getcwd(), "yt_cookies_stripped.txt")]:
+          persist_latest_cookies()
+          for tmp_c in [cookies_file, clean_cookie_file]:
               if tmp_c and os.path.exists(tmp_c):
                   try:
                       os.remove(tmp_c)
@@ -538,6 +541,15 @@ jobs:
                       pass
           print("Cleaned up temporary cookie and fallback files.")
           PYEOF
+
+      - name: Upload rotated YouTube cookies
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: octofetch-yt-cookies
+          path: yt_cookies_latest.txt
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Upload Media to Telegram
         env:
